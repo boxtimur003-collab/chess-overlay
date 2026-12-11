@@ -365,6 +365,8 @@ object Engine {
     private var nodes = 0L
     private var extLimit = 8
     private var mateMove: Move? = null
+    private var aggro = false
+    private var lastAggro = false
 
     init {
         val rnd = java.util.Random(20260101L)
@@ -522,6 +524,37 @@ object Engine {
             val dist = abs(wk / 8 - bk / 8) + abs(wk % 8 - bk % 8)
             if (s > 200) s += edge(bk) * 4 + (14 - dist) * 3
             else if (s < -200) s -= edge(wk) * 4 + (14 - dist) * 3
+        }
+        if (aggro) {
+            var att = 0
+            var cnt = 0
+            for (sq in 0 until 64) {
+                val c = b[sq]
+                if (c == '.') continue
+                val l = c.lowercaseChar()
+                if (l == 'p' || l == 'k') continue
+                cnt++
+                val white = c.isUpperCase()
+                val ek = if (white) bk else wk
+                if (ek < 0) continue
+                val d = maxOf(abs(sq / 8 - ek / 8), abs(sq % 8 - ek % 8))
+                if (d <= 3) {
+                    val w = when (l) {
+                        'q' -> 7
+                        'r' -> 4
+                        'n' -> 4
+                        else -> 3
+                    }
+                    att += (4 - d) * w * (if (white) 1 else -1)
+                }
+            }
+            s += att
+            if (endgame.not()) {
+                if (bk >= 0) s -= shield(b, bk, false)
+                if (wk >= 0) s += shield(b, wk, true)
+            }
+            if (s > 250) s += (14 - cnt) * 5
+            else if (s < -250) s -= (14 - cnt) * 5
         }
         return if (p.white) s else -s
     }
@@ -718,12 +751,21 @@ object Engine {
      *   гроссмейстер — до 15 ходов, до 40% времени; блиц — до 3 ходов, до 10% времени.
      * grandmaster=true: ещё и дебютная книга.
      */
-    fun think(pos: Position, depth: Int, timeMs: Long, grandmaster: Boolean): EngineResult {
+    fun think(pos: Position, depth: Int, timeMs: Long, grandmaster: Boolean, aggressive: Boolean = false): EngineResult {
         val t0 = System.currentTimeMillis()
+        aggro = aggressive
+        if (aggro != lastAggro) {
+            java.util.Arrays.fill(ttKey, 0L)
+            lastAggro = aggro
+        }
         val legal = pos.legal()
         if (legal.isEmpty()) return EngineResult(null, 0, 0, false)
         if (legal.size == 1) return EngineResult(legal[0], 0, 0, false)
 
+        if (grandmaster && aggressive) {
+            val sm = SharpBook.pick(pos)
+            if (sm != null) return EngineResult(sm, 0, 0, true)
+        }
         if (grandmaster) {
             val bm = Book.pick(pos)
             if (bm != null) return EngineResult(bm, 0, 0, true)
@@ -792,5 +834,54 @@ object Engine {
         }
         val mate = if (bestScore >= MATE - 300) (MATE - bestScore + 1) / 2 else 0
         return EngineResult(best, mate, reached, false)
+    }
+}
+
+/** Острые дебюты для «Легкого гроссмейстера»: быстрая атака на короля, ранние шахи и жертвы. */
+object SharpBook {
+    private val LINES = arrayOf(
+        // Гамбит Эванса
+        "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4 c5b4 c2c3 b4a5 d2d4 e5d4 e1g1 d4c3 d1b3 d8f6 e4e5 f6g6 b1c3 g8e7 c1a3",
+        // Датский гамбит
+        "e2e4 e7e5 d2d4 e5d4 c2c3 d4c3 f1c4 c3b2 c1b2 d7d5 c4d5 g8f6",
+        // Королевский гамбит, Музио
+        "e2e4 e7e5 f2f4 e5f4 g1f3 g7g5 f1c4 g5g4 e1g1 g4f3 d1f3 d8f6 e4e5 f6e5 d2d3 f8h6 b1c3 g8e7 c1d2 b8c6 a1e1",
+        // Шотландский гамбит
+        "e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f1c4 g8f6 e4e5 d7d5 c4b5 f6e4 f3d4 c8d7 b5c6 b7c6 e1g1",
+        // Венский гамбит
+        "e2e4 e7e5 b1c3 g8f6 f2f4 d7d5 f4e5 f6e4 g1f3 f8e7 d2d4 e8g8 f1d3 f7f5 e5f6 e7f6 e1g1",
+        // Жареная печень (за белых)
+        "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5 d7d5 e4d5 f6d5 g5f7 e8f7 d1f3 f7e6 b1c3 c6b4 e1g1 c7c6 d2d4",
+        // Будапештский гамбит (за чёрных)
+        "d2d4 g8f6 c2c4 e7e5 d4e5 f6g4 c1f4 b8c6 g1f3 f8b4 b1d2 d8e7 e2e3 g4e5",
+        // Бенкё-гамбит (за чёрных)
+        "d2d4 g8f6 c2c4 c7c5 d4d5 b7b5 c4b5 a7a6 b5a6 c8a6 b1c3 d7d6 g1f3 g7g6"
+    )
+    private val map = HashMap<String, ArrayList<Move>>()
+    private var built = false
+    private val rnd = java.util.Random()
+
+    private fun key(p: Position): String = String(p.b) + (if (p.white) "w" else "b")
+
+    private fun build() {
+        for (line in LINES) {
+            var p = Position.fromFen(Position.START) ?: continue
+            for (tok in line.split(" ")) {
+                val m = p.legal().firstOrNull { it.toString() == tok } ?: break
+                val list = map.getOrPut(key(p)) { ArrayList() }
+                if (list.contains(m).not()) list.add(m)
+                p = p.make(m)
+            }
+        }
+        built = true
+    }
+
+    fun pick(p: Position): Move? {
+        if (built.not()) build()
+        val l = map[key(p)] ?: return null
+        val legal = p.legal()
+        val c = l.filter { legal.contains(it) }
+        if (c.isEmpty()) return null
+        return c[rnd.nextInt(c.size)]
     }
 }

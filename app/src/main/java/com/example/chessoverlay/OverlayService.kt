@@ -9,7 +9,9 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
@@ -24,6 +26,9 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Gravity
@@ -34,35 +39,95 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import java.io.File
 import java.nio.ByteBuffer
+
+/** Скрытая подсказка хода: маленькие полупрозрачные точки (○ откуда, ● куда) или текст в углу доски. */
+class HintView(ctx: Context) : View(ctx) {
+    var board = RectF()
+    var flip = false
+    var move: Move? = null
+    var text: String? = null
+
+    private val dark = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(110, 0, 0, 0) }
+    private val light = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 255, 255, 255) }
+    private val ringD = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(110, 0, 0, 0)
+        style = Paint.Style.STROKE
+        strokeWidth = 5f
+    }
+    private val ringL = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(150, 255, 255, 255)
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+    }
+    private val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(120, 255, 255, 255)
+        textSize = 30f
+        setShadowLayer(4f, 0f, 0f, Color.argb(160, 0, 0, 0))
+    }
+
+    override fun onDraw(c: Canvas) {
+        if (board.width() < 8f || board.height() < 8f) return
+        val t = text
+        if (t != null) {
+            c.drawText(t, board.left + 12f, board.top + 30f, tp)
+            return
+        }
+        val m = move ?: return
+        val cell = board.width() / 8f
+        val r = cell * 0.07f
+        val x1 = board.left + ((if (flip) 7 - m.from % 8 else m.from % 8) + 0.5f) * cell
+        val y1 = board.top + ((if (flip) 7 - m.from / 8 else m.from / 8) + 0.5f) * board.height() / 8f
+        val x2 = board.left + ((if (flip) 7 - m.to % 8 else m.to % 8) + 0.5f) * cell
+        val y2 = board.top + ((if (flip) 7 - m.to / 8 else m.to / 8) + 0.5f) * board.height() / 8f
+        c.drawCircle(x1, y1, r * 1.4f, ringD)
+        c.drawCircle(x1, y1, r * 1.4f, ringL)
+        c.drawCircle(x2, y2, r + 2f, dark)
+        c.drawCircle(x2, y2, r, light)
+    }
+}
 
 class OverlayService : Service() {
     private lateinit var wm: WindowManager
     private lateinit var prefs: SharedPreferences
     private lateinit var arrow: ArrowView
+    private lateinit var hint: HintView
     private lateinit var bubble: TextView
+    private lateinit var stealth: TextView
     private lateinit var menu: LinearLayout
     private lateinit var bubbleLp: WindowManager.LayoutParams
+    private lateinit var stealthLp: WindowManager.LayoutParams
     private lateinit var menuLp: WindowManager.LayoutParams
     private lateinit var status: TextView
     private lateinit var btnAutoCap: Button
     private lateinit var btnAutoPlay: Button
+    private lateinit var btnStealth: Button
+    private lateinit var btnStealthEdit: Button
     private lateinit var levelBox: LinearLayout
     private var menuShown = false
     private var selectView: BoardSelectView? = null
     private var playWhite = true
     private val handler = Handler(Looper.getMainLooper())
 
-    // Блиц: 3 уровня; Гроссмейстер: Легкий / Средний / Сложный
+    // Блиц: 3 уровня; Гроссмейстер: Легкий (атакующий, быстрый) / Средний / Сложный
     private var level = 0
     private val blDepth = intArrayOf(4, 5, 6)
     private val blTime = longArrayOf(2000L, 3500L, 5000L)
-    private val gmDepth = intArrayOf(5, 10, 15)
-    private val gmTime = longArrayOf(3000L, 8000L, 15000L)
+    private val gmDepth = intArrayOf(6, 10, 15)
+    private val gmTime = longArrayOf(2500L, 8000L, 15000L)
     // режим: 0 = Блиц, 1 = Гроссмейстер
     private var mode = 0
+
+    // скрытный режим
+    private var stealthOn = false
+    private var stealthEdit = false
+    private var hintMode = 0 // 0 = точки, 1 = вибро-код, 2 = текст
+    private var hintOnly = false
+    private var bubbleAlpha = 1f
+    private var hintClear: Runnable? = null
 
     // захват экрана (кадры живут только в оперативной памяти)
     private var projection: MediaProjection? = null
@@ -163,10 +228,15 @@ class OverlayService : Service() {
         mode = prefs.getInt("mode9", 0).coerceIn(0, 1)
         scanMs = prefs.getLong("scanMs9", 500L)
         if (scanOpts.contains(scanMs).not()) scanMs = 500L
+        stealthOn = prefs.getBoolean("stealthOn", false)
+        hintMode = prefs.getInt("hintMode", 0).coerceIn(0, 2)
+        bubbleAlpha = prefs.getFloat("bubbleAlpha", 1f).coerceIn(0.1f, 1f)
         cleanupOldScreens()
         BoardRecognizer.loadTemplates(prefs) // эталоны остаются после перезапуска
         buildArrow()
+        buildHint()
         buildBubble()
+        buildStealth()
         buildMenu()
     }
 
@@ -207,6 +277,13 @@ class OverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
         wm.addView(arrow, params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, f))
         loadBoard()
+    }
+
+    private fun buildHint() {
+        hint = HintView(this)
+        val f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        wm.addView(hint, params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, f))
     }
 
     private fun roundBg(color: Int, r: Int) = GradientDrawable().apply {
@@ -277,6 +354,7 @@ class OverlayService : Service() {
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             background = roundBg(Color.parseColor("#EE1E1E1E"), 28)
+            alpha = bubbleAlpha
         }
         val f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
         bubbleLp = params(dp(56), dp(56), f)
@@ -284,6 +362,61 @@ class OverlayService : Service() {
         bubbleLp.y = dp(200)
         wm.addView(bubble, bubbleLp)
         makeDraggable(bubble, bubbleLp, bubble) { toggleMenu() }
+    }
+
+    /** Вторая кнопка «Сканировать»: прозрачность 99% (alpha 0.01). Нажатие = скрытый скан без стрелки. */
+    private fun buildStealth() {
+        stealth = TextView(this).apply {
+            text = "◎"
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = roundBg(Color.parseColor("#FF2E7D32"), 26)
+            alpha = 0.01f
+        }
+        val f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        stealthLp = params(dp(52), dp(52), f)
+        val sz = realSize()
+        stealthLp.x = prefs.getInt("stX", sz[0] - dp(60))
+        stealthLp.y = prefs.getInt("stY", dp(120))
+        wm.addView(stealth, stealthLp)
+        var dx = 0f
+        var dy = 0f
+        var sx = 0
+        var sy = 0
+        var moved = false
+        stealth.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    dx = e.rawX; dy = e.rawY; sx = stealthLp.x; sy = stealthLp.y; moved = false
+                }
+                MotionEvent.ACTION_MOVE -> if (stealthEdit) {
+                    val mx = (e.rawX - dx).toInt()
+                    val my = (e.rawY - dy).toInt()
+                    if (Math.abs(mx) > dp(4) || Math.abs(my) > dp(4)) moved = true
+                    if (moved) {
+                        stealthLp.x = sx + mx
+                        stealthLp.y = sy + my
+                        try {
+                            wm.updateViewLayout(stealth, stealthLp)
+                        } catch (ex: Exception) {
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (stealthEdit) {
+                        if (moved) prefs.edit().putInt("stX", stealthLp.x).putInt("stY", stealthLp.y).apply()
+                    } else stealthScan()
+                }
+            }
+            true
+        }
+        applyStealthState()
+    }
+
+    private fun applyStealthState() {
+        stealth.visibility = if (stealthOn) View.VISIBLE else View.GONE
+        stealth.alpha = if (stealthEdit) 0.85f else 0.01f
     }
 
     private fun btn(t: String, color: String = "#FF3A3A3A", click: () -> Unit) = Button(this).apply {
@@ -306,6 +439,9 @@ class OverlayService : Service() {
     private fun updateToggles() {
         styleToggle(btnAutoCap, "Автозахват", autoCapture)
         styleToggle(btnAutoPlay, "Автоход", autoPlay)
+        styleToggle(btnStealth, "Скрытный режим", stealthOn)
+        btnStealthEdit.text = if (stealthEdit) "Готово (закрепить)" else "Двигать скрытую кнопку"
+        btnStealthEdit.background = roundBg(Color.parseColor(if (stealthEdit) "#FF1565C0" else "#FF3A3A3A"), 8)
     }
 
     /** Сегментированный переключатель (компактный). */
@@ -404,6 +540,7 @@ class OverlayService : Service() {
             arrow.flip = playWhite.not()
             arrow.move = null
             arrow.invalidate()
+            clearHint()
             resetAuto()
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         row1.addView(segmented(listOf("⚡ Блиц", "♛ Гроссмейстер"), mode) { i ->
@@ -446,6 +583,48 @@ class OverlayService : Service() {
         row5.addView(btn("Закрыть") { stopSelf() }, lpB(0.8f))
         content.addView(row5, rowLp())
 
+        // скрытный режим
+        val rowS = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btnStealth = btn("Скрытный режим: выкл") { toggleStealth() }
+        btnStealthEdit = btn("Двигать скрытую кнопку") { toggleStealthEdit() }
+        rowS.addView(btnStealth, lpB(1f))
+        rowS.addView(btnStealthEdit, lpB(1f))
+        content.addView(rowS, rowLp())
+
+        content.addView(segmented(listOf("Показ: точки", "Показ: вибро", "Показ: текст"), hintMode) { i ->
+            hintMode = i
+            prefs.edit().putInt("hintMode", hintMode).apply()
+            status.text = "Скрытый показ хода: " + arrayOf("точки (кольцо — откуда, точка — куда)", "вибро-код", "текст в углу доски")[i]
+        }, rowLp())
+
+        // видимость плавающей кнопки ♞
+        val rowA = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        rowA.addView(TextView(this).apply {
+            text = "Видимость ♞"
+            textSize = 10f
+            setTextColor(Color.WHITE)
+        })
+        val sbar = SeekBar(this)
+        sbar.max = 90
+        sbar.progress = ((bubbleAlpha * 100).toInt() - 10).coerceIn(0, 90)
+        sbar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                bubbleAlpha = (p + 10) / 100f
+                bubble.alpha = bubbleAlpha
+            }
+
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+
+            override fun onStopTrackingTouch(s: SeekBar?) {
+                prefs.edit().putFloat("bubbleAlpha", bubbleAlpha).apply()
+            }
+        })
+        rowA.addView(sbar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        content.addView(rowA, rowLp())
+
         updateToggles()
 
         val f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -461,6 +640,7 @@ class OverlayService : Service() {
     private fun resetArrow() {
         arrow.move = null
         arrow.invalidate()
+        clearHint()
         status.text = "Стрелка сброшена"
         handler.postDelayed({
             if (busy.not()) {
@@ -480,7 +660,9 @@ class OverlayService : Service() {
     private fun setUiVisible(v: Boolean) {
         val vis = if (v) View.VISIBLE else View.INVISIBLE
         arrow.visibility = vis
+        hint.visibility = vis
         bubble.visibility = vis
+        stealth.visibility = if (v.not()) View.INVISIBLE else if (stealthOn) View.VISIBLE else View.GONE
         menu.visibility = if (v) (if (menuShown) View.VISIBLE else View.GONE) else View.INVISIBLE
     }
 
@@ -489,10 +671,124 @@ class OverlayService : Service() {
         val f = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         menuLp.flags = if (on) menuLp.flags and f.inv() else menuLp.flags or f
         bubbleLp.flags = if (on) bubbleLp.flags and f.inv() else bubbleLp.flags or f
+        stealthLp.flags = if (on) stealthLp.flags and f.inv() else stealthLp.flags or f
         try {
             wm.updateViewLayout(menu, menuLp)
             wm.updateViewLayout(bubble, bubbleLp)
+            wm.updateViewLayout(stealth, stealthLp)
         } catch (e: Exception) {
+        }
+    }
+
+    // ---------- скрытный режим ----------
+
+    private fun toggleStealth() {
+        stealthOn = stealthOn.not()
+        prefs.edit().putBoolean("stealthOn", stealthOn).apply()
+        if (stealthOn.not()) stealthEdit = false
+        applyStealthState()
+        updateToggles()
+        if (stealthOn) {
+            // на 3 секунды показываем кнопку, чтобы было видно, где она
+            stealth.alpha = 0.85f
+            handler.postDelayed({ applyStealthState() }, 3000L)
+            status.text = "Скрытный режим включён: невидимая кнопка (99% прозрачности). «Двигать скрытую кнопку» — поставить её вне доски."
+        } else {
+            status.text = "Скрытный режим выключен."
+        }
+    }
+
+    private fun toggleStealthEdit() {
+        if (stealthOn.not()) {
+            status.text = "Сначала включи скрытный режим."
+            return
+        }
+        stealthEdit = stealthEdit.not()
+        applyStealthState()
+        updateToggles()
+        status.text = if (stealthEdit) "Перетащи зелёный кружок туда, где удобно (вне доски), потом нажми «Готово»."
+        else "Скрытая кнопка закреплена (99% прозрачности)."
+    }
+
+    private fun stealthScan() {
+        if (busy) return
+        clearHint()
+        cycle(false, true)
+    }
+
+    private fun clearHint() {
+        hintClear?.let { handler.removeCallbacks(it) }
+        hint.move = null
+        hint.text = null
+        hint.invalidate()
+    }
+
+    private fun showHintText(t: String) {
+        hintClear?.let { handler.removeCallbacks(it) }
+        hint.board = arrow.board
+        hint.flip = playWhite.not()
+        hint.move = null
+        hint.text = t
+        hint.invalidate()
+        val r = Runnable { clearHint() }
+        hintClear = r
+        handler.postDelayed(r, 2000L)
+    }
+
+    private fun showHint(mv: Move, mateIn: Int) {
+        hintClear?.let { handler.removeCallbacks(it) }
+        hint.board = arrow.board
+        hint.flip = playWhite.not()
+        when (hintMode) {
+            1 -> {
+                vibrateMove(mv)
+                return
+            }
+            2 -> {
+                hint.text = fmt(mv) + (if (mateIn > 0) " #$mateIn" else "")
+                hint.move = null
+            }
+            else -> {
+                hint.text = null
+                hint.move = mv
+            }
+        }
+        hint.invalidate()
+        val r = Runnable { clearHint() }
+        hintClear = r
+        handler.postDelayed(r, 3500L)
+    }
+
+    private fun showHintError() {
+        if (hintMode == 1) vibrateRaw(longArrayOf(0L, 500L)) else showHintText("?")
+    }
+
+    /** Вибро-код: 4 числа — файл (a=1…h=8), ряд, файл, ряд клетки «куда». Число = количество коротких импульсов. */
+    private fun vibrateMove(mv: Move) {
+        val digits = intArrayOf(mv.from % 8 + 1, 8 - mv.from / 8, mv.to % 8 + 1, 8 - mv.to / 8)
+        val pat = ArrayList<Long>()
+        pat.add(0L)
+        for ((i, d) in digits.withIndex()) {
+            for (k in 0 until d) {
+                pat.add(70L)
+                pat.add(130L)
+            }
+            if (i < 3) pat[pat.size - 1] = 650L
+        }
+        vibrateRaw(pat.toLongArray())
+    }
+
+    @Suppress("DEPRECATION")
+    private fun vibrateRaw(pat: LongArray) {
+        try {
+            val vib: Vibrator = if (Build.VERSION.SDK_INT >= 31) {
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            } else {
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            if (Build.VERSION.SDK_INT >= 26) vib.vibrate(VibrationEffect.createWaveform(pat, -1))
+            else vib.vibrate(pat, -1)
+        } catch (e: Throwable) {
         }
     }
 
@@ -682,7 +978,7 @@ class OverlayService : Service() {
 
     /**
      * fullHide=true  — прячем всё (ручное «Сканировать»).
-     * fullHide=false — прячем только то, что реально попадает в кадр доски (стрелка, и меню/кнопку, если
+     * fullHide=false — прячем только то, что реально попадает в кадр доски (стрелка, подсказка, и меню/кнопку, если
      *                  они перекрывают доску). Кадр берётся из памяти, на диск ничего не пишется.
      */
     private fun captureBoard(fullHide: Boolean, done: (Bitmap?, String) -> Unit) {
@@ -699,6 +995,10 @@ class OverlayService : Service() {
         } else {
             if (arrow.move != null || arrow.showFrame) {
                 arrow.visibility = View.INVISIBLE
+                hid = true
+            }
+            if (hint.move != null || hint.text != null) {
+                hint.visibility = View.INVISIBLE
                 hid = true
             }
             if (RectF.intersects(b, viewRect(bubbleLp.x, bubbleLp.y, bubbleLp.width, bubbleLp.height))) {
@@ -784,6 +1084,7 @@ class OverlayService : Service() {
         busy = true
         arrow.move = null
         arrow.invalidate()
+        clearHint()
         status.text = "Запоминаю эталоны (нужна начальная позиция)..."
         val old = HashMap<String, String?>()
         for (t in "pnbrqk") old["tpl_$t"] = prefs.getString("tpl_$t", null)
@@ -912,10 +1213,12 @@ class OverlayService : Service() {
 
     private fun scan() {
         if (busy) return
+        clearHint()
         cycle(false)
     }
 
-    private fun cycle(auto: Boolean) {
+    /** stealthReq=true — скрытый скан: без мигания интерфейса и без стрелки, ход показывается подсказкой. */
+    private fun cycle(auto: Boolean, stealthReq: Boolean = false) {
         if (busy) return
         if (hasBoard().not()) {
             status.text = "Сначала нажми «Доска» и проведи пальцем сверху вниз."
@@ -929,15 +1232,17 @@ class OverlayService : Service() {
             return
         }
         busy = true
+        hintOnly = stealthReq
         if (auto.not()) {
             arrow.move = null
             arrow.invalidate()
-            status.text = "Скриншот..."
+            status.text = if (stealthReq) "Скрытый скан..." else "Скриншот..."
         }
-        captureBoard(auto.not()) { bmp, msg ->
+        captureBoard(auto.not() && stealthReq.not()) { bmp, msg ->
             if (bmp == null) {
                 busy = false
                 status.text = msg
+                if (stealthReq) showHintError()
             } else {
                 val white = playWhite
                 Thread {
@@ -967,6 +1272,7 @@ class OverlayService : Service() {
         val pos = if (fen != null) Position.fromFen(fen) else null
         if (fen == null || pos == null) {
             status.text = (if (auto) "Авто: " else "") + (if (fen == null) rec.msg else "Некорректный FEN: $fen")
+            if (hintOnly) showHintError()
             endCycle()
             return
         }
@@ -1015,10 +1321,11 @@ class OverlayService : Service() {
         val gm = mode == 1
         val d = if (gm) gmDepth[level] else blDepth[level]
         val t = if (gm) gmTime[level] else blTime[level]
-        status.text = prefix + (if (gm) "Думаю (гроссмейстер, до ${t / 1000} с)..." else "Думаю...")
+        val aggressive = gm && level == 0 // «Легкий гроссмейстер»: быстро добить партию атакой/матом
+        status.text = prefix + (if (gm) "Думаю (гроссмейстер, до ${t / 1000.0} с)..." else "Думаю...")
         Thread {
             val res = try {
-                Engine.think(pos, d, t, gm)
+                Engine.think(pos, d, t, gm, aggressive)
             } catch (e: Throwable) {
                 EngineResult(null, 0, 0, false)
             }
@@ -1030,6 +1337,7 @@ class OverlayService : Service() {
         val mv = res.move
         if (mv == null) {
             status.text = prefix + "Нет ходов"
+            if (hintOnly) showHintError()
             endCycle()
             return
         }
@@ -1042,6 +1350,13 @@ class OverlayService : Service() {
             arrow.invalidate()
             status.text = "Автоход: $info"
             playNow(pos, mv, placement, mate)
+        } else if (hintOnly) {
+            // скрытный режим: без стрелки
+            arrow.move = null
+            arrow.invalidate()
+            showHint(mv, res.mateIn)
+            status.text = prefix + info
+            endCycle()
         } else {
             arrow.move = mv
             arrow.flip = playWhite.not()
@@ -1121,7 +1436,7 @@ class OverlayService : Service() {
             projection?.stop()
         } catch (e: Exception) {
         }
-        for (v in listOf<View?>(arrow, bubble, menu, selectView)) {
+        for (v in listOf<View?>(arrow, hint, bubble, stealth, menu, selectView)) {
             try {
                 if (v != null) wm.removeView(v)
             } catch (e: Exception) {
