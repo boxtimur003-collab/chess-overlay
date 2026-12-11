@@ -100,12 +100,16 @@ class OverlayService : Service() {
     private lateinit var menu: LinearLayout
     private lateinit var bubbleLp: WindowManager.LayoutParams
     private lateinit var stealthLp: WindowManager.LayoutParams
+    private lateinit var arrowLp: WindowManager.LayoutParams
+    private lateinit var hintLp: WindowManager.LayoutParams
     private lateinit var menuLp: WindowManager.LayoutParams
     private lateinit var status: TextView
     private lateinit var btnAutoCap: Button
     private lateinit var btnAutoPlay: Button
     private lateinit var btnStealth: Button
     private lateinit var btnStealthEdit: Button
+    private lateinit var btnPass: Button
+    private var passMode = true
     private lateinit var levelBox: LinearLayout
     private var menuShown = false
     private var selectView: BoardSelectView? = null
@@ -231,6 +235,7 @@ class OverlayService : Service() {
         stealthOn = prefs.getBoolean("stealthOn", false)
         hintMode = prefs.getInt("hintMode", 0).coerceIn(0, 2)
         bubbleAlpha = prefs.getFloat("bubbleAlpha", 1f).coerceIn(0.1f, 1f)
+        passMode = prefs.getBoolean("passMode", true)
         cleanupOldScreens()
         BoardRecognizer.loadTemplates(prefs) // эталоны остаются после перезапуска
         buildArrow()
@@ -238,6 +243,7 @@ class OverlayService : Service() {
         buildBubble()
         buildStealth()
         buildMenu()
+        handler.post(syncRun)
     }
 
     // ---------- доска (SharedPreferences) ----------
@@ -277,6 +283,7 @@ class OverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
         val wlp = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, f)
         wlp.alpha = 0.7f
+        arrowLp = wlp
         wm.addView(arrow, wlp)
         loadBoard()
     }
@@ -287,6 +294,7 @@ class OverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
         val hlp = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, f)
         hlp.alpha = 0.7f
+        hintLp = hlp
         wm.addView(hint, hlp)
     }
 
@@ -421,6 +429,8 @@ class OverlayService : Service() {
     private fun applyStealthState() {
         stealth.visibility = if (stealthOn) View.VISIBLE else View.GONE
         stealth.alpha = if (stealthEdit) 0.85f else 0.01f
+        val stSz = if (stealthOn || passMode.not()) dp(52) else 1
+        fitWindow(stealth, stealthLp, stSz, stSz)
     }
 
     private fun btn(t: String, color: String = "#FF3A3A3A", click: () -> Unit) = Button(this).apply {
@@ -444,6 +454,8 @@ class OverlayService : Service() {
         styleToggle(btnAutoCap, "Автозахват", autoCapture)
         styleToggle(btnAutoPlay, "Автоход", autoPlay)
         styleToggle(btnStealth, "Скрытный режим", stealthOn)
+        btnPass.text = if (passMode) "Нажатия: сквозные ✓" else "Нажатия: блок (как раньше)"
+        btnPass.background = roundBg(Color.parseColor(if (passMode) "#FF2E7D32" else "#FF3A3A3A"), 8)
         btnStealthEdit.text = if (stealthEdit) "Готово (закрепить)" else "Двигать скрытую кнопку"
         btnStealthEdit.background = roundBg(Color.parseColor(if (stealthEdit) "#FF1565C0" else "#FF3A3A3A"), 8)
     }
@@ -628,6 +640,8 @@ class OverlayService : Service() {
         })
         rowA.addView(sbar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         content.addView(rowA, rowLp())
+        btnPass = btn("Нажатия: сквозные") { togglePass() }
+        content.addView(btnPass, rowLp())
 
         updateToggles()
 
@@ -638,7 +652,65 @@ class OverlayService : Service() {
         menuLp.x = dp(8)
         menuLp.y = sz[1] - dp(190)
         wm.addView(menu, menuLp)
+        resizeMenuWindow()
         makeVDraggable(handle, menuLp, menu)
+    }
+
+    // ---------- сквозные нажатия ----------
+    /** Окна оверлея без содержимого сжимаются до 1x1 px и не перехватывают нажатия по экрану. */
+    private val syncRun = object : Runnable {
+        override fun run() {
+            syncOverlays()
+            handler.postDelayed(this, 100L)
+        }
+    }
+
+    private fun fitWindow(v: View, lp: WindowManager.LayoutParams, w: Int, h: Int) {
+        if (lp.width != w || lp.height != h) {
+            lp.width = w
+            lp.height = h
+            try {
+                wm.updateViewLayout(v, lp)
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    private fun syncOverlays() {
+        val needArrow = arrow.move != null || arrow.showFrame
+        val needHint = hint.move != null || hint.text != null
+        val full = WindowManager.LayoutParams.MATCH_PARENT
+        val a = if (needArrow || passMode.not()) full else 1
+        val h = if (needHint || passMode.not()) full else 1
+        fitWindow(arrow, arrowLp, a, a)
+        fitWindow(hint, hintLp, h, h)
+        // два полноэкранных окна одновременно складываются по непрозрачности — подсказку делаем почти прозрачной
+        val ha = if (needArrow && needHint) 0.25f else 0.7f
+        if (hintLp.alpha != ha) {
+            hintLp.alpha = ha
+            try {
+                wm.updateViewLayout(hint, hintLp)
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    /** Меню закрыто — его окно 1x1 px (раньше оно оставалось невидимым прямоугольником 150dp внизу и глотало нажатия). */
+    private fun resizeMenuWindow() {
+        val sz = realSize()
+        val open = menuShown || passMode.not()
+        fitWindow(menu, menuLp, if (open) sz[0] - dp(16) else 1, if (open) dp(150) else 1)
+    }
+
+    private fun togglePass() {
+        passMode = passMode.not()
+        prefs.edit().putBoolean("passMode", passMode).apply()
+        syncOverlays()
+        resizeMenuWindow()
+        applyStealthState()
+        updateToggles()
+        status.text = if (passMode) "Нажатия сквозные: всё вне ♞ и открытого меню нажимается (игра, браузер)."
+        else "Режим «блок»: окна оверлея на весь экран, как раньше."
     }
 
     private fun resetArrow() {
@@ -657,6 +729,7 @@ class OverlayService : Service() {
     private fun toggleMenu() {
         menuShown = menuShown.not()
         menu.visibility = if (menuShown) View.VISIBLE else View.GONE
+        resizeMenuWindow()
         updateFrame()
     }
 
