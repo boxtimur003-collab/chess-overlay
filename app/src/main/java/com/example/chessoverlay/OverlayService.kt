@@ -275,7 +275,9 @@ class OverlayService : Service() {
         arrow = ArrowView(this)
         val f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-        wm.addView(arrow, params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, f))
+        val wlp = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, f)
+        wlp.alpha = 0.7f
+        wm.addView(arrow, wlp)
         loadBoard()
     }
 
@@ -283,7 +285,9 @@ class OverlayService : Service() {
         hint = HintView(this)
         val f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-        wm.addView(hint, params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, f))
+        val hlp = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, f)
+        hlp.alpha = 0.7f
+        wm.addView(hint, hlp)
     }
 
     private fun roundBg(color: Int, r: Int) = GradientDrawable().apply {
