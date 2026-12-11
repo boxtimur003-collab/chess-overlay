@@ -122,6 +122,7 @@ class OverlayService : Service() {
     private val blTime = longArrayOf(2000L, 3500L, 5000L)
     private val gmDepth = intArrayOf(6, 10, 15)
     private val gmTime = longArrayOf(2500L, 8000L, 15000L)
+    private val sfTime = longArrayOf(1000L, 4000L, 10000L)
     // режим: 0 = Блиц, 1 = Гроссмейстер
     private var mode = 0
 
@@ -229,7 +230,7 @@ class OverlayService : Service() {
         prefs = getSharedPreferences("chess_overlay", Context.MODE_PRIVATE)
         playWhite = prefs.getBoolean("playWhite", true)
         level = prefs.getInt("level11", prefs.getInt("level9", 0)).coerceIn(0, 2)
-        mode = prefs.getInt("mode9", 0).coerceIn(0, 1)
+        mode = prefs.getInt("mode9", 0).coerceIn(0, 2)
         scanMs = prefs.getLong("scanMs9", 500L)
         if (scanOpts.contains(scanMs).not()) scanMs = 500L
         stealthOn = prefs.getBoolean("stealthOn", false)
@@ -492,7 +493,7 @@ class OverlayService : Service() {
 
     private fun rebuildLevels() {
         levelBox.removeAllViews()
-        val labels = if (mode == 1) listOf("Легкий гроссмейстер", "Средний гроссмейстер", "Сложный гроссмейстер")
+        val labels = if (mode == 2) listOf("Быстрый 1 с", "Сильный 4 с", "Максимум 10 с") else if (mode == 1) listOf("Легкий гроссмейстер", "Средний гроссмейстер", "Сложный гроссмейстер")
         else listOf("Сложный", "Очень сложный", "Супер сложный")
         levelBox.addView(segmented(labels, level) { i ->
             level = i
@@ -559,12 +560,13 @@ class OverlayService : Service() {
             clearHint()
             resetAuto()
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row1.addView(segmented(listOf("⚡ Блиц", "♛ Гроссмейстер"), mode) { i ->
+        row1.addView(segmented(listOf("⚡ Блиц", "♛ Гроссмейстер", "♚ Stockfish"), mode) { i ->
             mode = i
             prefs.edit().putInt("mode9", mode).apply()
+            if (mode == 2) warmSf()
             rebuildLevels()
             resetAuto()
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f))
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2.6f))
         content.addView(row1, rowLp())
 
         // уровни (зависят от режима)
@@ -711,6 +713,15 @@ class OverlayService : Service() {
         updateToggles()
         status.text = if (passMode) "Нажатия сквозные: всё вне ♞ и открытого меню нажимается (игра, браузер)."
         else "Режим «блок»: окна оверлея на весь экран, как раньше."
+    }
+
+    /** Прогрев: запускаем Stockfish сразу при выборе режима, чтобы первый ход не ждал загрузки нейросети. */
+    private fun warmSf() {
+        status.text = "Запускаю Stockfish..."
+        Thread {
+            val err = StockfishEngine.start(applicationContext)
+            handler.post { status.text = if (err == null) "Stockfish готов ✓" else "Stockfish: $err" }
+        }.start()
     }
 
     private fun resetArrow() {
@@ -1395,6 +1406,35 @@ class OverlayService : Service() {
     }
 
     private fun runEngine(pos: Position, prefix: String, placement: String, auto: Boolean) {
+        if (mode == 2) {
+            val sfMs = sfTime[level]
+            val fen = BoardRecognizer.placement(pos.b) + (if (pos.white) " w " else " b ") +
+                    (if (pos.castle.isEmpty()) "-" else pos.castle) + " - 0 1"
+            status.text = prefix + "Stockfish думает (до ${sfMs / 1000.0} с)..."
+            Thread {
+                val sf = try {
+                    StockfishEngine.best(applicationContext, fen, sfMs)
+                } catch (e: Throwable) {
+                    SfResult(null, 0, 0, 0, e.message ?: "ошибка")
+                }
+                val m = sf.move
+                var note = ""
+                val res: EngineResult
+                if (m != null && pos.legal().contains(m)) {
+                    res = EngineResult(m, sf.mateIn, sf.depth, false)
+                } else {
+                    note = "Stockfish недоступен (" + (sf.error ?: "некорректный ход") + "), играет встроенный движок. "
+                    res = try {
+                        Engine.think(pos, 6, 5000L, true, false)
+                    } catch (e: Throwable) {
+                        EngineResult(null, 0, 0, false)
+                    }
+                }
+                val pf = prefix + note
+                handler.post { onBest(pos, res, pf, placement, auto) }
+            }.start()
+            return
+        }
         val gm = mode == 1
         val d = if (gm) gmDepth[level] else blDepth[level]
         val t = if (gm) gmTime[level] else blTime[level]
@@ -1507,6 +1547,7 @@ class OverlayService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         handler.removeCallbacksAndMessages(null)
+        StockfishEngine.stop()
         releaseProjection()
         cleanupOldScreens()
         try {

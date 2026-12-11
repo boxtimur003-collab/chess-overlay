@@ -4,6 +4,11 @@ plugins {
 }
 
 android {
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
     namespace = "com.example.chessoverlay"
     compileSdk = 34
     defaultConfig {
